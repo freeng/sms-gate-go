@@ -8,6 +8,8 @@
 go get github.com/freeng/sms-gate-go
 ```
 
+需要 Go 1.23 或更高版本。
+
 ```go
 import gate "github.com/freeng/sms-gate-go"
 

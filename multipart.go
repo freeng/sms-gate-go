@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -247,5 +248,7 @@ func (s *memoryStore) Add(ctx context.Context, part Segment) (Message, bool, err
 // Session namespaces are unique across links unless a shared store and
 // namespace are explicitly configured.
 func newNamespace() string {
-	return rand.Text()
+	var value [16]byte
+	_, _ = rand.Read(value[:])
+	return base64.RawURLEncoding.EncodeToString(value[:])
 }
