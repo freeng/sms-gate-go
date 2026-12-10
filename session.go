@@ -68,6 +68,7 @@ type Session struct {
 	lastRead  atomic.Int64
 	writeSlot chan struct{}
 	window    chan struct{}
+	batchSlot chan struct{}
 	inbound   chan PDU
 
 	pendingMu sync.Mutex
@@ -83,7 +84,7 @@ func newSession(ctx context.Context, conn net.Conn, p Protocol, user string, mod
 	ctx, cancel := context.WithCancelCause(ctx)
 	s := &Session{
 		conn: conn, protocol: p, user: user, mode: mode, server: server, node: node, cfg: cfg, ctx: ctx, cancel: cancel,
-		window: make(chan struct{}, cfg.Window), writeSlot: make(chan struct{}, 1),
+		window: make(chan struct{}, cfg.Window), writeSlot: make(chan struct{}, 1), batchSlot: make(chan struct{}, 1),
 		inbound: make(chan PDU, cfg.ReceiveQueue), pending: make(map[Sequence]pendingRequest),
 	}
 	s.namespace = newNamespace()
@@ -157,29 +158,77 @@ func (s *Session) request(ctx context.Context, req PDU, useWindow bool) (PDU, er
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
 	if useWindow {
-		select {
-		case s.window <- struct{}{}:
-			defer func() { <-s.window }()
-		case <-ctx.Done():
-			return PDU{}, ctx.Err()
-		case <-s.Done():
-			return PDU{}, s.Err()
+		if err := s.reserveWindow(ctx, 1); err != nil {
+			return PDU{}, err
 		}
+		defer s.releaseWindow(1)
 	}
 
+	sequence, entry, err := s.startRequest(ctx, req)
+	if err != nil {
+		return PDU{}, err
+	}
+	defer s.removePending(sequence)
+	return s.awaitReply(ctx, entry)
+}
+
+func (s *Session) reserveWindow(ctx context.Context, slots int) error {
+	if slots > 1 {
+		// Only one batch can hold a partial reservation.
+		select {
+		case s.batchSlot <- struct{}{}:
+			defer func() { <-s.batchSlot }()
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.Done():
+			return s.Err()
+		}
+	}
+	for i := range slots {
+		select {
+		case s.window <- struct{}{}:
+		case <-ctx.Done():
+			s.releaseWindow(i)
+			return ctx.Err()
+		case <-s.Done():
+			s.releaseWindow(i)
+			return s.Err()
+		}
+	}
+	return nil
+}
+
+func (s *Session) releaseWindow(slots int) {
+	for range slots {
+		<-s.window
+	}
+}
+
+func (s *Session) startRequest(ctx context.Context, req PDU) (Sequence, pendingRequest, error) {
 	req.Sequence = s.sequence()
 	entry := pendingRequest{command: req.Command | ResponseFlag, reply: make(chan PDU, 1)}
 	s.pendingMu.Lock()
 	s.pending[req.Sequence] = entry
 	s.pendingMu.Unlock()
-	defer func() {
-		s.pendingMu.Lock()
-		delete(s.pending, req.Sequence)
-		s.pendingMu.Unlock()
-	}()
-
 	if err := s.write(ctx, req); err != nil {
-		return PDU{}, err
+		s.removePending(req.Sequence)
+		return Sequence{}, pendingRequest{}, err
+	}
+	return req.Sequence, entry, nil
+}
+
+func (s *Session) removePending(sequence Sequence) {
+	s.pendingMu.Lock()
+	delete(s.pending, sequence)
+	s.pendingMu.Unlock()
+}
+
+func (s *Session) awaitReply(ctx context.Context, entry pendingRequest) (PDU, error) {
+	// Keep already received acknowledgements when a batch times out.
+	select {
+	case resp := <-entry.reply:
+		return s.checkReply(resp)
+	default:
 	}
 	select {
 	case resp := <-entry.reply:
@@ -250,6 +299,14 @@ func (s *Session) readLoop() {
 		if packet.Command&ResponseFlag != 0 {
 			s.pendingMu.Lock()
 			req, ok := s.pending[packet.Sequence]
+			if !ok && s.protocol == SGIP12 {
+				for sequence, candidate := range s.pending {
+					if sequence.Node == packet.Sequence.Node && sequence.Number == packet.Sequence.Number {
+						req, ok = candidate, true
+						break
+					}
+				}
+			}
 			s.pendingMu.Unlock()
 			if ok && (packet.Command == req.command || (s.protocol == SMPP34 && packet.Command == ResponseFlag)) {
 				select {
@@ -463,6 +520,10 @@ func (s *Session) Send(ctx context.Context, message Message) (Result, error) {
 }
 
 func (s *Session) sendPDU(ctx context.Context, pdu PDU) (Result, error) {
+	return s.sendPDUWithRetries(ctx, pdu, s.cfg.OverloadRetries)
+}
+
+func (s *Session) sendPDUWithRetries(ctx context.Context, pdu PDU, retries int) (Result, error) {
 	for attempt := 0; ; attempt++ {
 		resp, err := s.Request(ctx, pdu)
 		if err != nil {
@@ -472,7 +533,7 @@ func (s *Session) sendPDU(ctx context.Context, pdu PDU) (Result, error) {
 		if err != nil || result.Code == 0 {
 			return result, err
 		}
-		if s.protocol == SMGP30 || result.Code != s.overloadCode() || attempt >= s.cfg.OverloadRetries {
+		if !s.retryable(result) || attempt >= retries {
 			return result, &StatusError{Protocol: s.protocol, Command: resp.Command, Code: result.Code}
 		}
 		if err := waitDelay(ctx, s.Done(), s.cfg.RetryDelay); err != nil {
@@ -481,8 +542,12 @@ func (s *Session) sendPDU(ctx context.Context, pdu PDU) (Result, error) {
 	}
 }
 
+func (s *Session) retryable(result Result) bool {
+	return s.protocol != SMGP30 && result.Code == s.overloadCode()
+}
+
 // SendText encodes and splits the message, returning acknowledgements in
-// segment order. If sending stops early, previous results are still returned.
+// segment order. On error, only segments with decoded acknowledgements are returned.
 func (s *Session) SendText(ctx context.Context, template Message, value string, options TextOptions) ([]Result, error) {
 	parts, err := s.protocol.SplitText(template, value, options, byte(s.concatRef.Add(1)))
 	if err != nil {
@@ -512,18 +577,82 @@ func (s *Session) sendParts(ctx context.Context, parts []Message) ([]Result, err
 		}
 		packets[i] = packet
 	}
-	results := make([]Result, 0, len(parts))
-	for _, packet := range packets {
-		result, err := s.sendPDU(ctx, packet)
-		if err != nil {
+	if len(packets) > cap(s.window) {
+		results := make([]Result, 0, len(packets))
+		for _, packet := range packets {
+			result, err := s.sendPDU(ctx, packet)
 			if result.Sequence != (Sequence{}) {
 				results = append(results, result)
 			}
-			return results, err
+			if err != nil {
+				return results, err
+			}
 		}
-		results = append(results, result)
+		return results, nil
 	}
-	return results, nil
+
+	responses, batchErr := s.requestParts(ctx, packets)
+	results := make([]Result, 0, len(responses))
+	var resultErr error
+	for i, response := range responses {
+		if response.Command == 0 {
+			continue
+		}
+		result, err := s.protocol.DecodeResult(response)
+		if err == nil && result.Code != 0 {
+			err = &StatusError{Protocol: s.protocol, Command: response.Command, Code: result.Code}
+			if batchErr == nil && s.retryable(result) && s.cfg.OverloadRetries > 0 {
+				if err = waitDelay(ctx, s.Done(), s.cfg.RetryDelay); err == nil {
+					retry, retryErr := s.sendPDUWithRetries(ctx, packets[i], s.cfg.OverloadRetries-1)
+					if retry.Sequence != (Sequence{}) {
+						result = retry
+					}
+					err = retryErr
+				}
+			}
+		}
+		if result.Sequence != (Sequence{}) {
+			results = append(results, result)
+		}
+		if err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("segment %d: %w", i+1, err))
+		}
+	}
+	return results, errors.Join(batchErr, resultErr)
+}
+
+func (s *Session) requestParts(ctx context.Context, packets []PDU) ([]PDU, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
+	slots := min(len(packets), cap(s.window))
+	if err := s.reserveWindow(ctx, slots); err != nil {
+		return nil, err
+	}
+	defer s.releaseWindow(slots)
+
+	// Some peers only acknowledge fragments once the whole message is assembled.
+	sequences := make([]Sequence, 0, len(packets))
+	entries := make([]pendingRequest, 0, len(packets))
+	var batchErr error
+	for i, packet := range packets {
+		sequence, entry, err := s.startRequest(ctx, packet)
+		if err != nil {
+			batchErr = fmt.Errorf("send segment %d: %w", i+1, err)
+			break
+		}
+		sequences = append(sequences, sequence)
+		entries = append(entries, entry)
+	}
+	responses := make([]PDU, len(entries))
+	for i, entry := range entries {
+		response, err := s.awaitReply(ctx, entry)
+		s.removePending(sequences[i])
+		responses[i] = response
+		if err != nil && batchErr == nil {
+			batchErr = fmt.Errorf("acknowledge segment %d: %w", i+1, err)
+		}
+	}
+	return responses, batchErr
 }
 
 // Assemble combines messages received on this session. Use the package-level
