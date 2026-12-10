@@ -14,8 +14,6 @@ go get github.com/freeng/sms-gate-go
 import gate "github.com/freeng/sms-gate-go"
 ```
 
-仓库目前为私有，拉取依赖的环境需要有 GitHub 读取权限。
-
 ## 支持
 
 CMPP 2.0/3.0、SMPP 3.4、SGIP 1.2、SMGP 3.0。支持长短信、回执、混合协议监听及断线重连。
